@@ -100,6 +100,20 @@ make inference FAST_Q8=1
 
 Full step-by-step setup, model download, CLI flags, and benchmarks: **[01-qwen3-inference/README.md](01-qwen3-inference/README.md)**.
 
+#### Larger Qwen3 models and Qwen3-MoE (1.7B ... 32B, 30B-A3B, 235B-A22B)
+
+The exporter and the Linux engine also take every dense Qwen3 size (sharded checkpoints, untied `lm_head`)
+and Qwen3-MoE (128 experts, top-8 routing with an FP32 router). Tied dense models still export to the same v2 format;
+untied and MoE models use a v3 header.
+
+```bash
+python3 scripts/export_weights.py --model-dir models/qwen3-30b-a3b --out models/qwen3-30b-a3b.asmbin
+./build/asm-llm -m models/qwen3-30b-a3b.asmbin -p "Hello" -t $(nproc)
+```
+
+See **[PORTING-QWEN3.md](PORTING-QWEN3.md)** for the design and **[TESTING-QWEN3.md](TESTING-QWEN3.md)** for
+the test procedure, measured results and the parts not tested yet.
+
 ### 2. Boot Bare-Metal Qwen3-0.6B OS in 24 KB (`02-baremetal-os/`)
 
 ```bash

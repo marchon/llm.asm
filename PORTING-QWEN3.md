@@ -41,3 +41,7 @@ Phase 1 Linux engine (`build/asm-llm`). The bare-metal OS (Phase 2) still maps o
 2. NUMA: run with `numactl --interleave=all` first, then consider splitting weights per socket.
 3. Q4 experts (4.5 bpw) to bring 235B-A22B from about 250 GB to about 136 GB and speed up decode.
 4. Streaming export (download shard, export, delete) for 235B, whose BF16 weights take about 470 GB of disk.
+
+## Testing
+The full procedure, exact commands, the results table, the box hardware and the untested items are in
+[TESTING-QWEN3.md](TESTING-QWEN3.md).
