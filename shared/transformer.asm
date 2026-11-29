@@ -118,6 +118,8 @@ model_init:
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V3
     jne     .err_bad_hdr
 .ver_ok:
     xor     ecx, ecx
@@ -209,6 +211,46 @@ model_init:
     add     rax, r15
     mov     [rbx + CTX_FINAL_NORM_PTR], rax
 
+    ; LM head: tied -> embeddings, untied (v3) -> separate Q8_0 [vocab, dim] matrix
+    mov     rax, [rbx + CTX_EMB_PTR]
+    mov     qword [rbx + CTX_N_EXPERTS], 0
+    mov     qword [rbx + CTX_N_EXP_USED], 0
+    mov     qword [rbx + CTX_MOE_FLAGS], 0
+    cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V3
+    jb      .lm_head_set
+    mov     rcx, [r15 + HDR_OFF_LM_HEAD]
+    test    rcx, rcx
+    jz      .moe_hdr
+    lea     rax, [r15 + rcx]
+.moe_hdr:
+    ; Qwen3-MoE fields (all layers sparse when HDR_FLAG_MOE)
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_MOE
+    jz      .lm_head_set
+    mov     ecx, [r15 + HDR_N_EXPERTS]
+    mov     [rbx + CTX_N_EXPERTS], rcx
+    mov     ecx, [r15 + HDR_N_EXPERTS_USED]
+    test    ecx, ecx
+    jz      .err_bad_hdr
+    cmp     ecx, MAX_EXPERTS_USED
+    ja      .err_bad_hdr
+    cmp     rcx, [rbx + CTX_N_EXPERTS]
+    ja      .err_bad_hdr
+    mov     [rbx + CTX_N_EXP_USED], rcx
+    xor     ecx, ecx
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_NORM_TOPK
+    setnz   cl
+    mov     [rbx + CTX_MOE_FLAGS], rcx
+    mov     ecx, [r15 + HDR_MOE_HIDDEN]
+    mov     [rbx + CTX_HIDDEN_DIM], rcx ; FFN buffers sized for one expert
+    mov     rcx, [r15 + HDR_EXPERT_STRIDE]
+    mov     [rbx + CTX_EXPERT_STRIDE], rcx
+    mov     rcx, [r15 + HDR_OFF_ROUTER]
+    mov     [rbx + CTX_OFF_ROUTER], rcx
+    mov     rcx, [r15 + HDR_OFF_EXPERTS]
+    mov     [rbx + CTX_OFF_EXPERTS], rcx
+.lm_head_set:
+    mov     [rbx + CTX_LM_HEAD_PTR], rax
+
     ; Compute single anonymous mmap arena size for all activation buffers + KV cache
     ; First pass: compute exact aligned offsets (stored temporarily as relative offsets!)
     xor     rbp, rbp                    ; running offset = 0
@@ -284,6 +326,16 @@ model_init:
     ALLOC_BUF CTX_BUF_K_CACHE, rax
     ALLOC_BUF CTX_BUF_V_CACHE, rax
 
+    ; MoE scratch (allocated for dense too; tiny)
+    mov     rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    ALLOC_BUF CTX_BUF_MOE_OUT, rax
+    ALLOC_BUF CTX_BUF_MOE_ACC, rax
+    mov     rax, [rbx + CTX_N_EXPERTS]
+    add     rax, 8
+    shl     rax, 2
+    ALLOC_BUF CTX_BUF_ROUTER, rax
+
     ALIGN64 rbp
     mov     [rbx + CTX_ARENA_SIZE], rbp
 
@@ -302,6 +354,9 @@ model_init:
     add     rcx, 8
     dec     edx
     jnz     .reloc_lp
+    add     [rbx + CTX_BUF_MOE_OUT], rax
+    add     [rbx + CTX_BUF_MOE_ACC], rax
+    add     [rbx + CTX_BUF_ROUTER], rax
 
     ; Precompute exact FP64 RoPE inverse frequencies
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
@@ -774,6 +829,14 @@ transformer_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
+    cmp     qword [rbx + CTX_N_EXPERTS], 0
+    je      .dense_ffn
+    ; Qwen3-MoE sparse FFN: buf_xb = sum_k w_k * expert_k(buf_xb)
+    mov     rdi, [rsp + 24]             ; layer base (in_norm ptr == layer start)
+    call    moe_ffn
+    jmp     .ffn_residual
+
+.dense_ffn:
     ; Fused gate_proj + up_proj in ONE parallel matmul (contiguous in weights & arena!)
     mov     rdi, [rsp + 88]             ; gate_proj (contiguous with up_proj)
     mov     rsi, [rbx + CTX_BUF_XB]
@@ -797,6 +860,7 @@ transformer_forward:
     mov     r8,  [rbx + CTX_HIDDEN_DIM]
     call    tp_matmul_q8_0
 
+.ffn_residual:
     mov     rdi, [rbx + CTX_BUF_X]
     mov     rsi, [rbx + CTX_BUF_XB]
     mov     rdx, [rbx + CTX_DIM]
@@ -817,7 +881,7 @@ transformer_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
-    mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
+    mov     rdi, [rbx + CTX_LM_HEAD_PTR] ; tied embeddings or untied lm_head
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
@@ -975,6 +1039,178 @@ gqa_attn_range:
     pop     rbx
     ret
 %endif
+
+
+; ----------------------------------------------------------------------------
+; void moe_ffn(const void *layer_base)
+; Qwen3-MoE sparse block (no shared expert), input/output in buf_xb:
+;   p = softmax(router_fp32 @ xb); top-k experts by p (ties -> lowest id);
+;   if norm_topk_prob: w = p_k / sum(p_k); out = sum_k w_k * down_k(silu(gate_k xb) * up_k xb)
+; Expert block layout: [gate (mh x dim) | up (mh x dim)] ALIGN64 [down (dim x mh)]
+; ----------------------------------------------------------------------------
+moe_ffn:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8 + MAX_EXPERTS_USED * 8 + 16  ; ids[k] (u32) + w[k] (f32) pairs + scratch
+    ; [rsp + 0 + j*8]     = expert id (u32)
+    ; [rsp + 4 + j*8]     = weight (f32)
+    ; [rsp + K*8 + 0]     = layer_base
+    lea     rbx, [rel g_ctx]
+    mov     [rsp + MAX_EXPERTS_USED * 8], rdi
+
+    ; 1. Router logits (FP32 weights, FP32 activations)
+    mov     r12, rdi
+    add     r12, [rbx + CTX_OFF_ROUTER]  ; router row 0
+    mov     r13, [rbx + CTX_DIM]
+    shl     r13, 2                       ; row bytes
+    mov     r14, [rbx + CTX_BUF_ROUTER]
+    xor     r15d, r15d
+.rt_lp:
+    cmp     r15, [rbx + CTX_N_EXPERTS]
+    jae     .rt_done
+    mov     rdi, [rbx + CTX_BUF_XB]
+    mov     rsi, r12
+    mov     rdx, [rbx + CTX_DIM]
+    call    dot_f32_avx2
+    vmovss  [r14 + r15*4], xmm0
+    add     r12, r13
+    inc     r15
+    jmp     .rt_lp
+.rt_done:
+    mov     rdi, r14
+    mov     rsi, [rbx + CTX_N_EXPERTS]
+    call    softmax_avx2
+
+    ; 2. Top-k selection (k passes of argmax; probs >= 0, mark taken with -1)
+    xor     r15d, r15d                  ; j
+    vxorps  xmm5, xmm5, xmm5            ; sum of selected probs
+.tk_lp:
+    cmp     r15, [rbx + CTX_N_EXP_USED]
+    jae     .tk_done
+    mov     ecx, 0                      ; best id
+    vmovss  xmm1, [r14]                 ; best val
+    mov     edx, 1
+.am_lp:
+    cmp     rdx, [rbx + CTX_N_EXPERTS]
+    jae     .am_done
+    vmovss  xmm2, [r14 + rdx*4]
+    vucomiss xmm2, xmm1
+    jbe     .am_next                    ; strictly greater -> lowest id wins ties
+    vmovaps xmm1, xmm2
+    mov     ecx, edx
+.am_next:
+    inc     edx
+    jmp     .am_lp
+.am_done:
+    mov     [rsp + r15*8], ecx
+    vmovss  [rsp + r15*8 + 4], xmm1
+    vaddss  xmm5, xmm5, xmm1
+    mov     dword [r14 + rcx*4], 0xBF800000   ; -1.0f
+    inc     r15
+    jmp     .tk_lp
+.tk_done:
+    cmp     qword [rbx + CTX_MOE_FLAGS], 0
+    je      .w_ok
+    xor     ecx, ecx
+.nrm_lp:
+    cmp     rcx, [rbx + CTX_N_EXP_USED]
+    jae     .w_ok
+    vmovss  xmm1, [rsp + rcx*8 + 4]
+    vdivss  xmm1, xmm1, xmm5
+    vmovss  [rsp + rcx*8 + 4], xmm1
+    inc     ecx
+    jmp     .nrm_lp
+.w_ok:
+
+    ; 3. acc = 0
+    mov     rdi, [rbx + CTX_BUF_MOE_ACC]
+    mov     rcx, [rbx + CTX_DIM]
+    vxorps  ymm0, ymm0, ymm0
+    xor     eax, eax
+.z_lp:
+    vmovups [rdi + rax*4], ymm0
+    add     rax, 8
+    cmp     rax, rcx
+    jb      .z_lp
+
+    ; Precompute down offset inside expert block: ALIGN64(2 * mh * row_stride(dim))
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rax, [rbx + CTX_DIM]
+    mov     rdx, rax
+    shr     rdx, cl
+    add     rax, rdx                    ; row_stride(dim)
+    imul    rax, [rbx + CTX_HIDDEN_DIM]
+    add     rax, rax
+    ALIGN64 rax
+    mov     rbp, rax                    ; rbp = down offset
+
+    ; 4. Experts
+    xor     r15d, r15d
+.ex_lp:
+    cmp     r15, [rbx + CTX_N_EXP_USED]
+    jae     .ex_done
+    mov     eax, [rsp + r15*8]
+    imul    rax, [rbx + CTX_EXPERT_STRIDE]
+    add     rax, [rbx + CTX_OFF_EXPERTS]
+    add     rax, [rsp + MAX_EXPERTS_USED * 8]
+    mov     r12, rax                    ; expert block base
+
+    ; gate|up fused: M = 2*mh, K = dim -> buf_gate|buf_up (contiguous)
+    mov     rdi, r12
+    mov     rsi, [rbx + CTX_BUF_XB]
+    mov     rdx, [rbx + CTX_BUF_GATE]
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    add     rcx, rcx
+    mov     r8,  [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+
+    mov     rdi, [rbx + CTX_BUF_GATE]
+    mov     rsi, [rbx + CTX_BUF_UP]
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    call    silu_mul_avx2
+
+    ; down: M = dim, K = mh -> moe_out
+    lea     rdi, [r12 + rbp]
+    mov     rsi, [rbx + CTX_BUF_GATE]
+    mov     rdx, [rbx + CTX_BUF_MOE_OUT]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rbx + CTX_HIDDEN_DIM]
+    call    tp_matmul_q8_0
+
+    ; acc += w * moe_out
+    mov     rdi, [rbx + CTX_BUF_MOE_ACC]
+    mov     rsi, [rbx + CTX_BUF_MOE_OUT]
+    mov     rdx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rsp + r15*8 + 4]
+    call    saxpy_f32_avx2
+
+    inc     r15
+    jmp     .ex_lp
+.ex_done:
+    ; buf_xb = acc (caller adds residual)
+    mov     rdi, [rbx + CTX_BUF_XB]
+    mov     rsi, [rbx + CTX_BUF_MOE_ACC]
+    mov     rcx, [rbx + CTX_DIM]
+    xor     eax, eax
+.cp_lp:
+    vmovups ymm0, [rsi + rax*4]
+    vmovups [rdi + rax*4], ymm0
+    add     rax, 8
+    cmp     rax, rcx
+    jb      .cp_lp
+
+    add     rsp, 8 + MAX_EXPERTS_USED * 8 + 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 section .rodata
 align 4

@@ -41,7 +41,7 @@ default rel
 %define Q8_PREFETCH prefetcht0
 %endif
 
-%define Q8_MAX_K 16384
+%define Q8_MAX_K 32768
 
 section .text
 

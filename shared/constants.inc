@@ -42,9 +42,12 @@
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V3   3           ; 256-byte header: untied lm_head + MoE
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+%define HDR_FLAG_MOE        8
+%define HDR_FLAG_NORM_TOPK  16
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -68,6 +71,14 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
+%define HDR_OFF_LM_HEAD     112         ; uint64, 0 when tied (v3)
+; v3 extension (bytes 128..255)
+%define HDR_N_EXPERTS       128         ; uint32
+%define HDR_N_EXPERTS_USED  132         ; uint32 (top-k)
+%define HDR_MOE_HIDDEN      136         ; uint32 (moe_intermediate_size)
+%define HDR_EXPERT_STRIDE   144         ; uint64 bytes per expert [gate|up|down]
+%define HDR_OFF_ROUTER      152         ; uint64 router offset relative to layer start
+%define HDR_OFF_EXPERTS     160         ; uint64 expert[0] offset relative to layer start
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -95,7 +106,8 @@
 %define TOK_NL2             271
 
 ; --- Limits ---
-%define MAX_THREADS         64
+%define MAX_THREADS         256
+%define MAX_EXPERTS_USED    32
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
@@ -154,4 +166,14 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_SIZE            384
+%define CTX_LM_HEAD_PTR     384         ; == CTX_EMB_PTR when tied
+%define CTX_N_EXPERTS       392         ; 0 = dense
+%define CTX_N_EXP_USED      400
+%define CTX_MOE_FLAGS       408         ; bit0 = norm_topk_prob
+%define CTX_EXPERT_STRIDE   416
+%define CTX_OFF_ROUTER      424
+%define CTX_OFF_EXPERTS     432
+%define CTX_BUF_MOE_OUT     440         ; dim f32 (per-expert down_proj output)
+%define CTX_BUF_MOE_ACC     448         ; dim f32 (weighted expert sum)
+%define CTX_BUF_ROUTER      456         ; n_experts f32 (router logits / probs)
+%define CTX_SIZE            512
