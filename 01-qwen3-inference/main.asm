@@ -986,7 +986,7 @@ msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 msg_usage:
-    db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
+    db "asm-llm (pure x86-64 AVX2/FMA Qwen3 dense + Qwen3-MoE Q8_0, zero libc)", 10
     db "Usage: asm-llm -m <model.asmbin> [options]", 10
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
