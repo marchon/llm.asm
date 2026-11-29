@@ -317,11 +317,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     head_dim = int(cfg.get("head_dim") or dim // n_heads)
     vocab_size = int(cfg["vocab_size"])
     rms_norm_eps = float(cfg["rms_norm_eps"])
-    rope_theta = float(cfg["rope_theta"])
+    rope_theta = float(cfg.get("rope_theta") or cfg["rope_parameters"]["rope_theta"])
+    rs_cfg = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
+    assert rs_cfg.get("rope_type", rs_cfg.get("type", "default")) == "default", f"rope scaling {rs_cfg} not supported"
     tie_emb = bool(cfg.get("tie_word_embeddings", True))
 
     # Qwen3-MoE: every layer is sparse when decoder_sparse_step == 1 and mlp_only_layers == []
-    n_experts = int(cfg.get("num_experts") or 0)
+    n_experts = int(cfg.get("num_experts") or cfg.get("num_local_experts") or 0)
     n_experts_used = int(cfg.get("num_experts_per_tok") or 0)
     norm_topk = bool(cfg.get("norm_topk_prob", False))
     is_moe = n_experts > 0
